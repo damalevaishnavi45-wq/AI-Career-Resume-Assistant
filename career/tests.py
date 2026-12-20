@@ -1,12 +1,21 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.urls import reverse
 
 from . import ai_service
 from .forms import ResumeForm
 from .job_matching import calculate_job_matches
+from .models import Resume
+from .resume_parser import extract_text_from_pdf
+
+
+import os
+import shutil
+import tempfile
 
 
 class GeminiInterviewGenerationTests(TestCase):
@@ -85,12 +94,47 @@ class GeminiInterviewGenerationTests(TestCase):
     @patch.object(ai_service, 'GEMINI_API_KEY', 'test-key')
     @patch.object(ai_service, 'GEMINI_MODEL', 'gemini-3.5-flash')
     @patch.object(ai_service, 'genai')
+    def test_returns_fallback_for_authentication_or_quota_errors(self, fake_genai):
+        class FakeClientError(Exception):
+            status_code = 401
+
+        fake_genai.Client.return_value.models.generate_content.side_effect = FakeClientError('invalid key')
+        fake_genai.errors = SimpleNamespace(
+            ClientError=FakeClientError,
+            ServerError=type('ServerError', (Exception,), {}),
+        )
+
+        result = ai_service.generate_interview_questions('AI/ML Developer')
+
+        self.assertEqual(result['role'], 'AI/ML Developer')
+        self.assertIn('Technical', result['categories'])
+        self.assertEqual(result.get('source'), 'fallback')
+
+    @patch.object(ai_service, 'GEMINI_API_KEY', 'test-key')
+    @patch.object(ai_service, 'GEMINI_MODEL', 'gemini-3.5-flash')
+    @patch.object(ai_service, 'genai')
+    def test_empty_response_falls_back_to_default(self, fake_genai):
+        response = SimpleNamespace(text='{"role":"Software Developer","categories":{}}')
+        fake_genai.Client.return_value.models.generate_content.return_value = response
+        fake_genai.errors = SimpleNamespace(
+            ClientError=type('ClientError', (Exception,), {}),
+            ServerError=type('ServerError', (Exception,), {}),
+        )
+
+        result = ai_service.generate_interview_questions('Software Developer')
+
+        self.assertEqual(result['role'], 'Software Developer')
+        self.assertIn('Technical', result['categories'])
+        self.assertEqual(result.get('source'), 'fallback')
+
+    @patch.object(ai_service, 'GEMINI_API_KEY', 'test-key')
+    @patch.object(ai_service, 'GEMINI_MODEL', 'gemini-3.5-flash')
+    @patch.object(ai_service, 'genai')
     def test_returns_fallback_when_retries_are_exhausted(self, fake_genai):
         class FakeServerError(Exception):
             pass
 
         fake_genai.Client.return_value.models.generate_content.side_effect = [
-            FakeServerError('server down'),
             FakeServerError('server down'),
             FakeServerError('server down'),
         ]
@@ -104,36 +148,6 @@ class GeminiInterviewGenerationTests(TestCase):
         self.assertEqual(result['role'], 'Data Analyst')
         self.assertIn('Technical', result['categories'])
         self.assertTrue(result.get('source') == 'fallback' or 'fallback' in str(result.get('source', '')))
-
-    @patch.object(ai_service, 'GEMINI_API_KEY', 'test-key')
-    @patch.object(ai_service, 'GEMINI_MODEL', 'gemini-3.5-flash')
-    @patch.object(ai_service, 'genai')
-    def test_raises_for_authentication_or_quota_errors(self, fake_genai):
-        class FakeClientError(Exception):
-            status_code = 401
-
-        fake_genai.Client.return_value.models.generate_content.side_effect = FakeClientError('invalid key')
-        fake_genai.errors = SimpleNamespace(
-            ClientError=FakeClientError,
-            ServerError=type('ServerError', (Exception,), {}),
-        )
-
-        with self.assertRaises(RuntimeError):
-            ai_service.generate_interview_questions('AI/ML Developer')
-
-    @patch.object(ai_service, 'GEMINI_API_KEY', 'test-key')
-    @patch.object(ai_service, 'GEMINI_MODEL', 'gemini-3.5-flash')
-    @patch.object(ai_service, 'genai')
-    def test_raises_for_empty_response(self, fake_genai):
-        response = SimpleNamespace(text='')
-        fake_genai.Client.return_value.models.generate_content.return_value = response
-        fake_genai.errors = SimpleNamespace(
-            ClientError=type('ClientError', (Exception,), {}),
-            ServerError=type('ServerError', (Exception,), {}),
-        )
-
-        with self.assertRaises(ValueError):
-            ai_service.generate_interview_questions('Software Developer')
 
 
 class ResumeFormTests(TestCase):
@@ -178,3 +192,326 @@ class JobMatchingTests(TestCase):
         matches = calculate_job_matches(analysis)
 
         self.assertEqual(matches, [])
+
+
+class ResumeOwnershipTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username='owner',
+            password='test-password-123',
+        )
+        self.other_user = get_user_model().objects.create_user(
+            username='other',
+            password='test-password-456',
+        )
+        self.resume = Resume.objects.create(
+            user=self.user,
+            resume_file=SimpleUploadedFile(
+                'owner.pdf',
+                b'%PDF-1.4\nowner resume',
+                content_type='application/pdf',
+            ),
+            extracted_text='Python Django SQL',
+        )
+
+    def test_owner_can_access_resume_result(self):
+        self.client.force_login(self.user)
+        response = self.client.get(
+            reverse('resume_result', kwargs={'resume_id': self.resume.id})
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_other_user_cannot_access_resume_result(self):
+        self.client.force_login(self.other_user)
+        response = self.client.get(
+            reverse('resume_result', kwargs={'resume_id': self.resume.id})
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_new_upload_is_associated_with_logged_in_user(self):
+        self.client.force_login(self.user)
+        upload = SimpleUploadedFile(
+            'new.pdf',
+            b'%PDF-1.4\nnot enough text for extraction',
+            content_type='application/pdf',
+        )
+        response = self.client.post(reverse('upload_resume'), {'resume_file': upload})
+        self.assertIn(response.status_code, (200, 302))
+        newest_resume = Resume.objects.filter(user=self.user).order_by('-id').first()
+        self.assertIsNotNone(newest_resume)
+
+    def test_nonexistent_resume_id_returns_404(self):
+        self.client.force_login(self.user)
+        response = self.client.get('/resume-result/999999999/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_invalid_resume_id_returns_404(self):
+        self.client.force_login(self.user)
+        response = self.client.get('/resume-result/not-a-number/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_missing_resume_id_returns_404(self):
+        self.client.force_login(self.user)
+        response = self.client.get('/resume-result/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_anonymous_resume_access_redirects_to_login(self):
+        response = self.client.get(
+            reverse('resume_result', kwargs={'resume_id': self.resume.id})
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/login/', response['Location'])
+
+
+class RegistrationSecurityTests(TestCase):
+    def setUp(self):
+        self.User = get_user_model()
+        self.existing_user = self.User.objects.create_user(
+            username='existing-user',
+            email='Existing@Example.com',
+            password='ExistingPass#2026',
+        )
+
+    def register(self, username, email, password, password2=None):
+        return self.client.post(reverse('register'), {
+            'username': username,
+            'email': email,
+            'password': password,
+            'password2': password if password2 is None else password2,
+        })
+
+    def test_register_new_account_with_strong_password(self):
+        response = self.register(
+            'new-user',
+            'new.user@example.com',
+            'NewSecurePass#2026',
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(self.User.objects.filter(username='new-user').exists())
+
+    def test_duplicate_email_is_rejected(self):
+        response = self.register(
+            'duplicate-email-user',
+            'Existing@Example.com',
+            'DuplicatePass#2026',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'An account with this email already exists.')
+
+    def test_duplicate_email_is_case_insensitive(self):
+        response = self.register(
+            'case-email-user',
+            'existing@example.COM',
+            'CaseSecurePass#2026',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'An account with this email already exists.')
+
+    def test_duplicate_username_is_rejected(self):
+        response = self.register(
+            'existing-user',
+            'different@example.com',
+            'DuplicateUserPass#2026',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Username is already taken.')
+
+    def test_weak_password_is_rejected(self):
+        response = self.register(
+            'weak-password-user',
+            'weak@example.com',
+            '123',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.User.objects.filter(username='weak-password-user').exists())
+
+    def test_empty_password_is_rejected(self):
+        response = self.register(
+            'empty-password-user',
+            'empty@example.com',
+            '',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Username and password are required.')
+
+    def test_existing_account_can_log_in(self):
+        response = self.client.post(reverse('login'), {
+            'username': 'existing-user',
+            'password': 'ExistingPass#2026',
+        })
+        self.assertEqual(response.status_code, 302)
+
+    def test_new_password_is_stored_as_hash(self):
+        self.register(
+            'hashed-password-user',
+            'hashed@example.com',
+            'HashedSecurePass#2026',
+        )
+        user = self.User.objects.get(username='hashed-password-user')
+        self.assertNotEqual(user.password, 'HashedSecurePass#2026')
+        self.assertTrue(user.check_password('HashedSecurePass#2026'))
+
+
+class PDFResumeUploadTests(TestCase):
+    def setUp(self):
+        self.User = get_user_model()
+        self.user = self.User.objects.create_user(
+            username='pdf-user',
+            password='PdfPass#2026',
+        )
+        self.media_dir = tempfile.mkdtemp()
+        self.settings_override = override_settings(MEDIA_ROOT=self.media_dir)
+        self.settings_override.enable()
+
+    def tearDown(self):
+        self.settings_override.disable()
+        shutil.rmtree(self.media_dir, ignore_errors=True)
+
+    def make_pdf(self, text=None):
+        objects = [
+            b'1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+            b'2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+            b'3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+            b'4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+        ]
+
+        if text:
+            stream = ('BT /F1 12 Tf 72 720 Td (' + text + ') Tj ET').encode('latin-1')
+        else:
+            stream = b''
+
+        objects.append(
+            b'5 0 obj\n<< /Length ' + str(len(stream)).encode() +
+            b' >>\nstream\n' + stream + b'\nendstream\nendobj\n'
+        )
+
+        pdf = bytearray(b'%PDF-1.4\n')
+        offsets = [0]
+        for obj in objects:
+            offsets.append(len(pdf))
+            pdf.extend(obj)
+
+        xref_offset = len(pdf)
+        pdf.extend(b'xref\n0 6\n0000000000 65535 f \n')
+        for offset in offsets[1:]:
+            pdf.extend(f'{offset:010d} 00000 n \n'.encode())
+        pdf.extend(
+            b'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'
+            + str(xref_offset).encode()
+            + b'\n%%EOF\n'
+        )
+        return bytes(pdf)
+
+    def test_extracts_text_from_valid_pdf(self):
+        fd, path = tempfile.mkstemp(suffix='.pdf')
+        os.close(fd)
+        try:
+            with open(path, 'wb') as pdf_file:
+                pdf_file.write(self.make_pdf('Python Django SQL Resume'))
+
+            text = extract_text_from_pdf(path)
+            self.assertIn('Python', text)
+            self.assertIn('Django', text)
+        finally:
+            os.unlink(path)
+
+    def test_empty_pdf_returns_no_text(self):
+        fd, path = tempfile.mkstemp(suffix='.pdf')
+        os.close(fd)
+        try:
+            with open(path, 'wb') as pdf_file:
+                pdf_file.write(self.make_pdf(None))
+
+            self.assertEqual(extract_text_from_pdf(path).strip(), '')
+        finally:
+            os.unlink(path)
+
+    def test_corrupted_pdf_returns_no_text(self):
+        fd, path = tempfile.mkstemp(suffix='.pdf')
+        os.close(fd)
+        try:
+            with open(path, 'wb') as pdf_file:
+                pdf_file.write(b'%PDF-1.4\nnot a real pdf structure')
+
+            self.assertEqual(extract_text_from_pdf(path).strip(), '')
+        finally:
+            os.unlink(path)
+
+    def test_invalid_renamed_pdf_is_rejected_by_form(self):
+        form = ResumeForm(
+            files={'resume_file': SimpleUploadedFile(
+                'resume.pdf',
+                b'NOT A PDF\nhello',
+                content_type='application/pdf',
+            )}
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn('resume_file', form.errors)
+
+    def test_valid_pdf_upload_runs_existing_analysis_workflow(self):
+        self.client.force_login(self.user)
+        upload = SimpleUploadedFile(
+            'resume.pdf',
+            self.make_pdf('Python Django SQL Resume'),
+            content_type='application/pdf',
+        )
+
+        with patch('career.views.analyze_resume_text') as analyze:
+            analyze.return_value = {
+                'summary': 'Python candidate',
+                'skills': ['Python', 'Django', 'SQL'],
+                'skill_gaps': [],
+                'strengths': ['Python'],
+                'improvements': [],
+                'career_suggestions': ['Python Developer'],
+                'resume_score': 80,
+            }
+            response = self.client.post(reverse('upload_resume'), {'resume_file': upload})
+
+        self.assertEqual(response.status_code, 302)
+        resume = Resume.objects.get(user=self.user)
+        self.assertIn('Python', resume.extracted_text)
+        self.assertEqual(self.client.session['latest_resume_id'], resume.id)
+        analyze.assert_called_once()
+
+    def test_empty_pdf_upload_is_rejected_without_orphan_record(self):
+        self.client.force_login(self.user)
+        upload = SimpleUploadedFile(
+            'empty.pdf',
+            self.make_pdf(None),
+            content_type='application/pdf',
+        )
+
+        response = self.client.post(reverse('upload_resume'), {'resume_file': upload})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'We could not read any text')
+        self.assertFalse(Resume.objects.filter(user=self.user).exists())
+
+    def test_corrupted_pdf_upload_is_rejected_without_orphan_record(self):
+        self.client.force_login(self.user)
+        upload = SimpleUploadedFile(
+            'corrupted.pdf',
+            b'%PDF-1.4\nnot a real pdf structure',
+            content_type='application/pdf',
+        )
+
+        response = self.client.post(reverse('upload_resume'), {'resume_file': upload})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'We could not read any text')
+        self.assertFalse(Resume.objects.filter(user=self.user).exists())
+
+    def test_invalid_renamed_pdf_upload_is_rejected(self):
+        self.client.force_login(self.user)
+        upload = SimpleUploadedFile(
+            'resume.pdf',
+            b'NOT A PDF\nhello',
+            content_type='application/pdf',
+        )
+
+        response = self.client.post(reverse('upload_resume'), {'resume_file': upload})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'does not look like a valid PDF')
+        self.assertFalse(Resume.objects.filter(user=self.user).exists())

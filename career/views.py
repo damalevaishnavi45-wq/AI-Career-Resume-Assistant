@@ -3,9 +3,11 @@ import os
 import shutil
 import tempfile
 
-from django.shortcuts import redirect, render
+from django.core.exceptions import ValidationError
 from django.contrib.auth import authenticate, login, logout, get_user_model
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.password_validation import validate_password
+from django.shortcuts import get_object_or_404, redirect, render
 
 from .ai_service import analyze_resume_text, generate_interview_questions, _is_resource_exhausted_error
 from .forms import ResumeForm
@@ -27,7 +29,9 @@ def upload_resume(request):
     if request.method == 'POST':
         form = ResumeForm(request.POST, request.FILES)
         if form.is_valid():
-            resume = form.save()
+            resume = form.save(commit=False)
+            resume.user = request.user
+            resume.save()
             # Ensure the saved file is closed so external readers can open it reliably on Windows.
             try:
                 resume.resume_file.close()
@@ -58,6 +62,12 @@ def upload_resume(request):
             resume.save(update_fields=['extracted_text'])
 
             if not extracted_text or not extracted_text.strip():
+                try:
+                    resume.resume_file.delete(save=False)
+                except Exception:
+                    logger.exception('Failed to delete uploaded PDF after text extraction failure for resume_id=%s', resume.id)
+                resume.delete()
+
                 form.add_error(
                     'resume_file',
                     'We could not read any text from that PDF. Please upload a readable PDF with text content.'
@@ -83,7 +93,7 @@ def upload_resume(request):
 
 @login_required(login_url='login')
 def resume_result(request, resume_id):
-    resume = Resume.objects.get(id=resume_id)
+    resume = get_object_or_404(Resume, id=resume_id, user=request.user)
     analysis = request.session.get(f'resume_analysis_{resume_id}')
     error_message = request.session.pop(f'resume_error_{resume_id}', None)
 
@@ -106,6 +116,8 @@ def job_matching(request):
             'job_matching.html',
             {'message': 'Please upload and analyze your resume first to see job matches.'},
         )
+
+    resume = get_object_or_404(Resume, id=latest_resume_id, user=request.user)
 
     analysis = request.session.get(f'resume_analysis_{latest_resume_id}')
     if not analysis:
@@ -138,11 +150,8 @@ def interview_prep(request):
     resume = None
     resume_text = ''
     if latest_resume_id:
-        try:
-            resume = Resume.objects.get(id=latest_resume_id)
-            resume_text = resume.extracted_text or ''
-        except Resume.DoesNotExist:
-            resume = None
+        resume = get_object_or_404(Resume, id=latest_resume_id, user=request.user)
+        resume_text = resume.extracted_text or ''
 
     generated = None
     error_message = None
@@ -189,11 +198,8 @@ def career_guidance(request):
     resume = None
     resume_text = ''
     if latest_resume_id:
-        try:
-            resume = Resume.objects.get(id=latest_resume_id)
-            resume_text = resume.extracted_text or ''
-        except Resume.DoesNotExist:
-            resume = None
+        resume = get_object_or_404(Resume, id=latest_resume_id, user=request.user)
+        resume_text = resume.extracted_text or ''
 
     guidance = None
     error_message = None
@@ -242,10 +248,10 @@ def register_view(request):
     error = None
     User = get_user_model()
     if request.method == 'POST':
-        username = request.POST.get('username')
-        email = request.POST.get('email')
-        password = request.POST.get('password')
-        password2 = request.POST.get('password2')
+        username = (request.POST.get('username') or '').strip()
+        email = (request.POST.get('email') or '').strip()
+        password = request.POST.get('password') or ''
+        password2 = request.POST.get('password2') or ''
 
         if not username or not password:
             error = 'Username and password are required.'
@@ -253,14 +259,21 @@ def register_view(request):
             error = 'Passwords do not match.'
         elif User.objects.filter(username=username).exists():
             error = 'Username is already taken.'
+        elif email and User.objects.filter(email__iexact=email).exists():
+            error = 'An account with this email already exists.'
         else:
-            user = User.objects.create_user(username=username, email=email, password=password)
-            user.save()
-            # auto-login after registration
-            user = authenticate(request, username=username, password=password)
-            if user:
-                login(request, user)
-                return redirect('home')
+            try:
+                new_user = User(username=username, email=email)
+                validate_password(password, user=new_user)
+            except ValidationError as validation_error:
+                error = ' '.join(validation_error.messages)
+            else:
+                user = User.objects.create_user(username=username, email=email, password=password)
+                user.save()
+                user = authenticate(request, username=username, password=password)
+                if user:
+                    login(request, user)
+                    return redirect('home')
 
     return render(request, 'register.html', {'error_message': error})
 
