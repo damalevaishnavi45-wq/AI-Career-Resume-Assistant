@@ -155,6 +155,7 @@ def interview_prep(request):
 
     generated = None
     error_message = None
+    use_resume = False
 
     if request.method == 'POST':
         role = request.POST.get('role')
@@ -179,6 +180,7 @@ def interview_prep(request):
         'resume': resume,
         'generated': generated,
         'error_message': error_message,
+        'use_resume': use_resume,
     })
 
 
@@ -203,6 +205,7 @@ def career_guidance(request):
 
     guidance = None
     error_message = None
+    use_resume = False
 
     if request.method == 'POST':
         goal = request.POST.get('goal')
@@ -215,7 +218,8 @@ def career_guidance(request):
         try:
             from .ai_service import generate_career_guidance
 
-            guidance = generate_career_guidance(goal=goal, resume_skills=skills or resume_text)
+            resume_guidance_skills = (skills or resume_text) if use_resume else None
+            guidance = generate_career_guidance(goal=goal, resume_skills=resume_guidance_skills)
             request.session['last_career_guidance'] = guidance
         except Exception:
             logger.exception('Career guidance generation failed for goal=%s', goal)
@@ -226,6 +230,7 @@ def career_guidance(request):
         'resume': resume,
         'guidance': guidance,
         'error_message': error_message,
+        'use_resume': use_resume,
     })
 
 
@@ -270,14 +275,14 @@ def register_view(request):
             else:
                 user = User.objects.create_user(username=username, email=email, password=password)
                 user.save()
-                user = authenticate(request, username=username, password=password)
-                if user:
-                    login(request, user)
-                    return redirect('home')
+                login(request, user)
+                return redirect('home')
 
     return render(request, 'register.html', {'error_message': error})
 
 
+@login_required(login_url='login')
 def logout_view(request):
-    logout(request)
+    if request.method == 'POST':
+        logout(request)
     return redirect('login')

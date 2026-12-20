@@ -34,7 +34,7 @@
                     </div>
                     <div class="col-md-4">
                         <div class="form-check">
-                            <input class="form-check-input" type="checkbox" name="use_resume" id="use_resume">
+                            <input class="form-check-input" type="checkbox" name="use_resume" id="use_resume"{% if use_resume %} checked{% endif %}>
                             <label class="form-check-label" for="use_resume">Tailor to my resume (if available)</label>
                         </div>
                     </div>
@@ -78,6 +78,7 @@
                     <form method="post">
                         {% csrf_token %}
                         <input type="hidden" name="role" value="{{ generated.role }}">
+                        {% if use_resume %}<input type="hidden" name="use_resume" value="1">{% endif %}
                         <button class="btn btn-outline-secondary" type="submit">Regenerate</button>
                     </form>
                 </div>

@@ -515,3 +515,229 @@ class PDFResumeUploadTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'does not look like a valid PDF')
         self.assertFalse(Resume.objects.filter(user=self.user).exists())
+
+
+class CareerGuidanceTests(TestCase):
+    def setUp(self):
+        self.User = get_user_model()
+        self.user = self.User.objects.create_user(
+            username='guidance-owner',
+            password='GuidancePass#2026',
+        )
+        self.other_user = self.User.objects.create_user(
+            username='guidance-other',
+            password='GuidanceOther#2026',
+        )
+        self.resume = Resume.objects.create(
+            user=self.user,
+            resume_file=SimpleUploadedFile(
+                'guidance.pdf',
+                b'%PDF-1.4\nPython Django SQL Resume',
+                content_type='application/pdf',
+            ),
+            extracted_text='Python Django SQL',
+        )
+
+    def career_guidance_url(self):
+        return reverse('career_guidance')
+
+    def test_anonymous_user_is_redirected_to_login(self):
+        response = self.client.get(self.career_guidance_url())
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/login/', response['Location'])
+
+    def test_authenticated_user_without_resume_sees_guidance_form(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(self.career_guidance_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Get personalized career guidance')
+        self.assertContains(response, 'Career Goal')
+
+    def test_user_cannot_use_another_users_resume(self):
+        session = self.client.session
+        session['latest_resume_id'] = self.resume.id
+        session.save()
+        self.client.force_login(self.other_user)
+
+        response = self.client.get(self.career_guidance_url())
+
+        self.assertEqual(response.status_code, 404)
+
+    @patch('career.ai_service.generate_career_guidance')
+    def test_successful_guidance_response_renders(self, generate_guidance):
+        generate_guidance.return_value = {
+            'current_skill_summary': 'Python and Django foundations.',
+            'recommended_career_direction': 'Python Developer',
+            'skills_already_strong': ['Python', 'Django'],
+            'skills_to_improve': ['Testing', 'REST APIs'],
+            'suggested_technologies': ['Git', 'SQL'],
+            'suggested_projects': ['Build a Django CRUD app.'],
+            'suggested_learning_roadmap': ['Learn testing.', 'Deploy a project.'],
+            'entry_level_roles': ['Python Developer Intern'],
+            'next_steps': ['Create a portfolio project.'],
+        }
+        self.client.force_login(self.user)
+
+        response = self.client.post(self.career_guidance_url(), {
+            'goal': 'Python Developer',
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Python and Django foundations.')
+        self.assertContains(response, 'Python Developer')
+        self.assertContains(response, 'Build a Django CRUD app.')
+        generate_guidance.assert_called_once()
+
+    @patch.object(ai_service, 'GEMINI_API_KEY', None)
+    def test_gemini_unavailable_returns_existing_fallback(self):
+        guidance = ai_service.generate_career_guidance(
+            'Python Developer',
+            ['Python', 'Django'],
+        )
+
+        self.assertEqual(
+            guidance['recommended_career_direction'],
+            'Python Developer',
+        )
+        self.assertIn('Git and GitHub', guidance['skills_to_improve'])
+        self.assertIn('Django', guidance['suggested_projects'][0])
+
+    def test_missing_resume_id_uses_guidance_form(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(self.career_guidance_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Career Goal')
+
+    def test_stale_or_invalid_resume_id_returns_404(self):
+        self.client.force_login(self.user)
+        session = self.client.session
+        session['latest_resume_id'] = 999999999
+        session.save()
+
+        response = self.client.get(self.career_guidance_url())
+
+        self.assertEqual(response.status_code, 404)
+
+
+class AuthAndRegenerateTests(TestCase):
+    def setUp(self):
+        self.User = get_user_model()
+        self.user = self.User.objects.create_user(
+            username='security-user',
+            password='SecurityPass#2026',
+        )
+        self.resume = Resume.objects.create(
+            user=self.user,
+            resume_file=SimpleUploadedFile(
+                'security.pdf',
+                b'%PDF-1.4\nPython Django SQL Resume',
+                content_type='application/pdf',
+            ),
+            extracted_text='Python Django SQL',
+        )
+
+    def test_logout_requires_post_and_redirects_to_login(self):
+        self.client.force_login(self.user)
+
+        get_response = self.client.get(reverse('logout'))
+
+        self.assertEqual(get_response.status_code, 302)
+        self.assertIn('/login/', get_response['Location'])
+
+        post_response = self.client.post(reverse('logout'))
+
+        self.assertEqual(post_response.status_code, 302)
+        self.assertIn('/login/', post_response['Location'])
+        self.assertNotIn('_auth_user_id', self.client.session)
+
+    @patch('career.views.authenticate')
+    def test_registration_logs_in_created_user_without_authenticate(self, authenticate):
+        response = self.client.post(reverse('register'), {
+            'username': 'direct-login-user',
+            'email': 'direct-login@example.com',
+            'password': 'DirectLogin#2026',
+            'password2': 'DirectLogin#2026',
+        })
+
+        self.assertEqual(response.status_code, 302)
+        authenticate.assert_not_called()
+        self.assertTrue(self.User.objects.filter(username='direct-login-user').exists())
+
+    @patch('career.ai_service.generate_career_guidance')
+    def test_career_guidance_does_not_use_resume_when_unchecked(self, generate_guidance):
+        generate_guidance.return_value = {
+            'current_skill_summary': 'General guidance.',
+            'recommended_career_direction': 'Python Developer',
+            'skills_already_strong': [],
+            'skills_to_improve': [],
+            'suggested_technologies': [],
+            'suggested_projects': [],
+            'suggested_learning_roadmap': [],
+            'entry_level_roles': [],
+            'next_steps': [],
+        }
+        self.client.force_login(self.user)
+        session = self.client.session
+        session['latest_resume_id'] = self.resume.id
+        session['resume_analysis_' + str(self.resume.id)] = {'skills': ['Python', 'Django']}
+        session.save()
+
+        self.client.post(reverse('career_guidance'), {
+            'goal': 'Python Developer',
+        })
+
+        generate_guidance.assert_called_once_with(
+            goal='Python Developer',
+            resume_skills=None,
+        )
+
+    @patch('career.views.generate_interview_questions')
+    def test_interview_regenerate_preserves_use_resume(self, generate_questions):
+        generate_questions.return_value = {
+            'role': 'Python Developer',
+            'categories': {'Technical': []},
+        }
+        self.client.force_login(self.user)
+        session = self.client.session
+        session['latest_resume_id'] = self.resume.id
+        session.save()
+
+        response = self.client.post(reverse('interview_prep'), {
+            'role': 'Python Developer',
+            'use_resume': '1',
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="use_resume" value="1"')
+
+    @patch('career.ai_service.generate_career_guidance')
+    def test_career_guidance_regenerate_preserves_use_resume(self, generate_guidance):
+        generate_guidance.return_value = {
+            'current_skill_summary': 'Python guidance.',
+            'recommended_career_direction': 'Python Developer',
+            'skills_already_strong': ['Python'],
+            'skills_to_improve': [],
+            'suggested_technologies': [],
+            'suggested_projects': [],
+            'suggested_learning_roadmap': [],
+            'entry_level_roles': [],
+            'next_steps': [],
+        }
+        self.client.force_login(self.user)
+        session = self.client.session
+        session['latest_resume_id'] = self.resume.id
+        session['resume_analysis_' + str(self.resume.id)] = {'skills': ['Python']}
+        session.save()
+
+        response = self.client.post(reverse('career_guidance'), {
+            'goal': 'Python Developer',
+            'use_resume': '1',
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="use_resume" value="1"')
