@@ -21,12 +21,12 @@ from django.contrib.auth import get_user_model
 results = {
     'page_load': 'FAIL',
     'submit': 'FAIL',
-    'gemini_generation': 'FAIL',
+    'groq_generation': 'FAIL',
     'result_displayed': 'FAIL',
     'retry_behavior': 'NOT TRIGGERED',
     'error': None,
     'code_modified': 'NO',
-    'gemini_api_called': 'NO',
+    'groq_api_called': 'NO',
     'approx_calls': 0,
 }
 
@@ -66,13 +66,17 @@ try:
 
     # Detect failures
     if 'Could not generate interview questions' in content or 'Could not generate' in content:
-        results['gemini_generation'] = 'FAIL'
+        results['groq_generation'] = 'FAIL'
         results['result_displayed'] = 'FAIL'
+    elif 'Starter questions · not AI-generated' in content:
+        results['groq_generation'] = 'FALLBACK'
+        results['result_displayed'] = 'PASS'
+        results['error'] = 'Groq response unavailable; labeled fallback was displayed'
     else:
         if 'Questions for' in content:
-            results['gemini_generation'] = 'PASS'
+            results['groq_generation'] = 'PASS'
             results['result_displayed'] = 'PASS'
-            results['gemini_api_called'] = 'YES'
+            results['groq_api_called'] = 'YES'
         else:
             results['error'] = 'No generated content found in response'
 

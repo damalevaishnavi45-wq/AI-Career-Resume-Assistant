@@ -4,7 +4,7 @@
 
 AI Career & Resume Assistant is a student-level web application that helps users (students and early-career job seekers) upload resumes, get a simple AI-driven analysis, find skill-based job matches, practice interview questions, and receive beginner-friendly career guidance.
 
-This implementation uses Django as the backend and Google Gemini (via the `google-genai` SDK) for AI-powered resume analysis, interview preparation and career guidance.
+This implementation uses Django as the backend and Groq (via Groq's official `groq` Python SDK and API) for AI-powered resume analysis, interview preparation and career guidance.
 
 ## Problem Statement
 
@@ -22,12 +22,12 @@ Many students struggle to convert academic projects and course work into effecti
 
 - **User Registration / Login / Logout** — basic Django authentication.
 - **Resume PDF Upload** — upload a PDF resume saved to `media/resumes/`.
-- **Resume Analysis using Google Gemini** — structured JSON analysis (summary, skills, strengths, gaps, score).
+- **Resume Analysis using Groq** — structured JSON analysis (summary, skills, strengths, gaps, score).
 - **Resume Score and feedback** — a simple numeric score and textual guidance.
 - **Skills, skill gaps, strengths and improvements** — parsed and presented in the UI.
 - **Job Matching** — a skill-based matching algorithm implemented in `career/job_matching.py`.
-- **Interview Preparation using Google Gemini** — generates beginner-friendly interview questions in JSON and displays them.
-- **Career Guidance using Google Gemini** — structured suggestions and next steps for a student's career goals.
+- **Interview Preparation using Groq** — generates beginner-friendly interview questions in JSON and displays them.
+- **Career Guidance using Groq** — structured suggestions and next steps for a student's career goals.
 
 ## Technologies Used
 
@@ -35,7 +35,7 @@ Many students struggle to convert academic projects and course work into effecti
 - Django
 - HTML, CSS, JavaScript
 - Bootstrap (used in templates)
-- Google Gemini API (`google-genai`) — used server-side through the `career/ai_service.py` wrapper
+- Groq API (`groq` official Python SDK) — used server-side through the `career/ai_service.py` wrapper
 - `python-dotenv` for loading `.env`
 - `pypdf` for PDF text extraction
 - SQLite (project includes `db.sqlite3`)
@@ -46,20 +46,20 @@ Note: The project templates are server-rendered Django templates. React and Vite
 
 Simple flow:
 
-User → Login → Dashboard → Select Feature (Resume Analysis / Job Matching / Interview Prep / Career Guidance) → Resume / Input → Processing (local parsing + Gemini calls) → Result (displayed on page)
+User → Login → Dashboard → Select Feature (Resume Analysis / Job Matching / Interview Prep / Career Guidance) → Resume / Input → Processing (local parsing + Groq calls) → Result (displayed on page)
 
 ## Project Structure (important files & folders)
 
 - `manage.py` — Django management entrypoint
 - `requirements.txt` — Python dependencies used for the project
 - `db.sqlite3` — project SQLite database (development)
-- `.env` — environment variables (contains `GEMINI_API_KEY`; do not commit or expose this file)
+- `.env` — environment variables (contains `GROQ_API_KEY`; do not commit or expose this file)
 - `backend/` — Django project settings and WSGI/ASGI
   - `backend/settings.py`
   - `backend/urls.py`
 - `career/` — main Django app
   - `career/views.py` — view functions for upload, analysis, interview prep, career guidance
-  - `career/ai_service.py` — wrapper for Google Gemini (`google-genai`) calls and retry logic
+  - `career/ai_service.py` — wrapper for Groq API calls and retry logic
   - `career/resume_parser.py` — PDF extraction (uses `pypdf` lazily)
   - `career/job_matching.py` — skill-based matching helper
   - `career/models.py` — `Resume` model
@@ -73,15 +73,19 @@ User → Login → Dashboard → Select Feature (Resume Analysis / Job Matching 
 
 Do not modify the project structure when running the application.
 
-## Gemini API Integration
+## Groq API Integration
 
-The app uses Google Gemini via the `google-genai` Python SDK. Gemini is used for:
+The app uses Groq's official Python SDK and chat-completions API for:
 
 - Resume Analysis (`analyze_resume_text` in `career/ai_service.py`)
 - Interview Preparation (`generate_interview_questions` in `career/ai_service.py`)
 - Career Guidance (`generate_career_guidance` in `career/ai_service.py`)
 
-The implementation loads the API key from `.env` (the `GEMINI_API_KEY` environment variable). The code includes conservative retry logic for transient server errors (three attempts with a short delay). This README does not include or reveal the API key.
+The implementation loads `GROQ_API_KEY` and `GROQ_MODEL` from the process environment or project-root `.env`. The default model is `openai/gpt-oss-20b`, listed in Groq's [model documentation](https://console.groq.com/docs/models) and chat-completions rate-limit table. Requests use Groq's [chat completions API](https://console.groq.com/docs/text-chat) with JSON-object output, a 30-second timeout and no hidden SDK retries; application logic retries at most once only for temporary server/network errors. HTTP 429 responses are handled separately and are not automatically retried, to avoid wasting quota. Authentication, unavailable-model and malformed/empty responses safely use existing fallbacks. Fallback results are explicitly labeled as not AI-generated.
+
+Interview diagnostic logs contain the configured model, an allow-listed finish reason, extraction and JSON-parse status, whether content was empty, a summary of known top-level JSON field types plus an unknown-field count, question counts by category, and allow-listed validation/outcome codes with the affected field/category/item index. They do not log completion contents, prompts, resume text, API keys, or arbitrary response fields. Other Groq request logs use error categories, status, model and exception type rather than provider error bodies.
+
+Groq's [public rate-limit documentation](https://console.groq.com/docs/rate-limits) lists `openai/gpt-oss-20b`, but the published model table gives Developer-plan limits and does not guarantee a particular account's Free Plan entitlement or remaining limits. Check the Groq Console's model permissions and limits page for the current account. The application does not enable billing; Free Plan availability and quota remain controlled by Groq.
 
 ## Job Matching
 
@@ -105,19 +109,21 @@ python -m venv venv
 
 ```powershell
 python -m pip install -r requirements.txt
-# If you plan to call Gemini, also install google-genai in the same venv:
-python -m pip install google-genai
 ```
 
-4. Ensure `.env` exists at the project root and contains `GEMINI_API_KEY` (do not commit this file):
+4. Ensure `.env` exists at the project root and contains your Groq key and (optionally) model. Do not commit this file; `.env` is ignored by Git.
 
 ```
-GEMINI_API_KEY=your_api_key_here
+GROQ_API_KEY=your_groq_api_key_here
+GROQ_MODEL=openai/gpt-oss-20b
 ```
 
 ## Environment Variables
 
-- `GEMINI_API_KEY`: Your Google Gemini API key used by `google-genai`. Do NOT expose this key in source control, logs, or public places.
+- `GROQ_API_KEY`: Your Groq API key. Keep it private; do not put it in source control, logs, or public places.
+- `GROQ_MODEL`: Optional Groq chat-completion model ID. Defaults to `openai/gpt-oss-20b`; confirm model access and Free Plan limits in the Groq Console.
+
+Resume uploads are limited to 5 MB, 100 PDF pages and 200,000 extracted text characters. The PDF reader also uses a bounded root-object recovery limit; extracted text is counted through pypdf's text visitor. These are practical safeguards, not a guarantee against every PDF parser CPU or memory exhaustion attack. For higher-risk deployments, PDF parsing should additionally run in a resource-limited worker/process.
 
 ## How to Run the Project
 
@@ -143,10 +149,9 @@ Functional tests performed during development:
 - Login / Register / Logout: tested successfully
 - Resume Analysis: tested successfully
 - Job Matching: tested successfully
-- Interview Preparation: tested successfully (Gemini generation verified)
-- Career Guidance: tested successfully (Gemini generation verified)
-- Gemini generation tested during functional runs; final functional tests reported no application errors
-- Gemini API cost during testing: ₹0 (no paid usage beyond free/testing limits)
+- Interview Preparation: provider behavior covered by mocked Groq SDK tests
+- Career Guidance: provider behavior covered by mocked Groq SDK tests
+- Groq live generation requires a locally configured key and available account quota; it is not exercised by the automated test suite.
 
 ## Limitations
 
@@ -154,7 +159,7 @@ Functional tests performed during development:
   - Resume parsing depends on text-based PDFs; scanned images without OCR may not parse correctly.
   - The job-matching logic is rule-based and simple — it is not a production recommender system.
   - The app stores uploaded resumes locally under `media/` and uses SQLite by default; this is suitable for demos only.
-  - Gemini calls depend on external API availability and may incur costs if used beyond free tiers.
+  - Groq calls depend on external API availability and account-level model permissions and rate limits. Free Plan access/limits can change and are not guaranteed by this application.
 
 ## Future Scope
 
@@ -169,4 +174,4 @@ AI Career & Resume Assistant is a compact, student-oriented project demonstratin
 
 ---
 
-If you plan to run Gemini calls, ensure `GEMINI_API_KEY` is set in `.env` and `google-genai` is installed in the same Python environment used to run the Django app.
+To run Groq-backed features, set `GROQ_API_KEY` in the project-root `.env`, optionally configure `GROQ_MODEL`, and install dependencies from `requirements.txt` in the same Python environment used to run Django.

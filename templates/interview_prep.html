@@ -46,6 +46,17 @@
 
             {% if generated %}
                 <hr class="my-4">
+                {% if generated.source == 'fallback' %}
+                    <div class="badge bg-warning-subtle text-warning-emphasis mb-3">Starter questions · not AI-generated</div>
+                {% elif generated.truncated %}
+                    <div class="alert alert-warning" role="status">
+                        Groq reached the completion-token limit. {{ generated.question_count }} of {{ generated.expected_question_count }} questions passed validation; no additional generation request was made.
+                    </div>
+                {% elif generated.completeness == 'partial' %}
+                    <div class="alert alert-warning" role="status">
+                        Groq returned {{ generated.question_count }} of {{ generated.expected_question_count }} requested questions. This is a partial AI-generated set; missing questions were not invented.
+                    </div>
+                {% endif %}
                 <h4 class="mb-3">Questions for {{ generated.role }}</h4>
                 <div class="accordion" id="questionsAccordion">
                     {% for category, items in generated.categories.items %}
@@ -57,7 +68,19 @@
                                         <div class="card border-0 shadow-sm h-100">
                                             <div class="card-body">
                                                 <h6 class="fw-semibold">{{ q.question }}</h6>
-                                                <p class="mb-1"><strong>Guidance:</strong> {{ q.guidance }}</p>
+                                                {% if q.sample_answer %}
+                                                    <p class="mb-2"><strong>Sample answer:</strong> {{ q.sample_answer }}</p>
+                                                {% elif q.guidance %}
+                                                    <p class="mb-2"><strong>Answer guidance:</strong> {{ q.guidance }}</p>
+                                                {% endif %}
+                                                {% if q.follow_up_questions %}
+                                                    <p class="mb-1"><strong>Follow-up questions:</strong></p>
+                                                    <ul>
+                                                        {% for follow_up in q.follow_up_questions %}
+                                                            <li>{{ follow_up }}</li>
+                                                        {% endfor %}
+                                                    </ul>
+                                                {% endif %}
                                                 {% if q.key_points %}
                                                     <p class="mb-1"><strong>Key points:</strong></p>
                                                     <ul>

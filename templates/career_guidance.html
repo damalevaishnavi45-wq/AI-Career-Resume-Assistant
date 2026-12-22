@@ -46,6 +46,9 @@
 
             {% if guidance %}
                 <hr class="my-4">
+                {% if guidance.source == 'fallback' %}
+                    <div class="badge bg-warning-subtle text-warning-emphasis mb-3">General fallback guidance · not AI-generated</div>
+                {% endif %}
                 <div class="row g-4">
                     <div class="col-12">
                         <h4 class="mb-2">Current Skill Summary</h4>

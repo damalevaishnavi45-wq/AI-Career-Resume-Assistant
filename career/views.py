@@ -9,14 +9,35 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.password_validation import validate_password
 from django.shortcuts import get_object_or_404, redirect, render
 
-from .ai_service import analyze_resume_text, generate_interview_questions, _is_resource_exhausted_error
+from .ai_service import (
+    analyze_resume_text,
+    generate_interview_questions,
+)
 from .forms import ResumeForm
 from .job_matching import calculate_job_matches
 from .models import Resume
-from .resume_parser import extract_text_from_pdf
+from .resume_parser import PDFResourceLimitError, extract_text_from_pdf
 
 
 logger = logging.getLogger(__name__)
+
+
+def _ai_fallback_notice(result):
+    """Explain that fallback content is not a generated AI response."""
+    category = (result or {}).get('provider_error')
+    if category == 'quota_exhausted':
+        return 'Groq daily request quota has been reached. Basic fallback content is shown; it is not AI-generated.'
+    if category == 'rate_limited':
+        return 'Groq is rate-limiting requests right now. Please wait before trying again; fallback content is shown and is not AI-generated.'
+    if category == 'rate_limit_or_quota':
+        return 'Groq rejected the request due to a usage limit. Please check the Groq console limits; fallback content is shown and is not AI-generated.'
+    if category == 'authentication':
+        return 'Groq authentication failed. Please check the server API-key configuration; fallback content is shown and is not AI-generated.'
+    if category == 'model_unavailable':
+        return 'The configured Groq model is unavailable. Please check GROQ_MODEL; fallback content is shown and is not AI-generated.'
+    if category == 'not_configured':
+        return 'Groq is not configured. Basic fallback content is shown; it is not AI-generated.'
+    return 'Groq could not provide an AI response. Basic fallback content is shown; it is not AI-generated.'
 
 
 @login_required(login_url='login')
@@ -43,6 +64,7 @@ def upload_resume(request):
             # independent file handle (avoids reading the original upload handle).
             saved_path = getattr(resume.resume_file, 'path', None)
             extracted_text = ''
+            pdf_limit_code = None
             if saved_path and os.path.exists(saved_path) and os.path.getsize(saved_path) > 0:
                 tmp = None
                 try:
@@ -50,7 +72,10 @@ def upload_resume(request):
                     tmp = tmp_f.name
                     tmp_f.close()
                     shutil.copyfile(saved_path, tmp)
-                    extracted_text = extract_text_from_pdf(tmp)
+                    try:
+                        extracted_text = extract_text_from_pdf(tmp)
+                    except PDFResourceLimitError as exc:
+                        pdf_limit_code = exc.code
                 finally:
                     try:
                         if tmp and os.path.exists(tmp):
@@ -64,13 +89,34 @@ def upload_resume(request):
             if not extracted_text or not extracted_text.strip():
                 try:
                     resume.resume_file.delete(save=False)
-                except Exception:
-                    logger.exception('Failed to delete uploaded PDF after text extraction failure for resume_id=%s', resume.id)
+                except Exception as exc:
+                    logger.error(
+                        'Failed to remove rejected uploaded PDF; exception_type=%s',
+                        type(exc).__name__,
+                    )
                 resume.delete()
 
+                safe_pdf_errors = {
+                    'page_limit': (
+                        'This PDF has more than 100 pages. Please upload a '
+                        'shorter document.'
+                    ),
+                    'text_limit': (
+                        'This PDF contains too much text to process. Please '
+                        'upload a shorter or more concise resume.'
+                    ),
+                    'complexity_limit': (
+                        'This PDF is too complex to process safely. Please '
+                        'upload a simpler PDF.'
+                    ),
+                }
                 form.add_error(
                     'resume_file',
-                    'We could not read any text from that PDF. Please upload a readable PDF with text content.'
+                    safe_pdf_errors.get(
+                        pdf_limit_code,
+                        'We could not read any text from that PDF. Please upload '
+                        'a readable PDF with text content.',
+                    ),
                 )
                 return render(request, 'upload_resume.html', {'form': form})
 
@@ -78,8 +124,13 @@ def upload_resume(request):
                 analysis = analyze_resume_text(extracted_text)
                 request.session[f'resume_analysis_{resume.id}'] = analysis
                 request.session['latest_resume_id'] = resume.id
-            except Exception:
-                logger.exception('Resume analysis failed for resume_id=%s', resume.id)
+                if analysis.get('source') == 'fallback':
+                    request.session[f'resume_error_{resume.id}'] = _ai_fallback_notice(analysis)
+            except Exception as exc:
+                logger.error(
+                    'Resume analysis failed; exception_type=%s',
+                    type(exc).__name__,
+                )
                 request.session[f'resume_error_{resume.id}'] = (
                     'We could not analyze your resume right now. Please try again later.'
                 )
@@ -170,9 +221,20 @@ def interview_prep(request):
             generated = generate_interview_questions(role=role, resume_skills=skills)
             request.session['last_interview_prep'] = generated
             if generated and generated.get('source') == 'fallback':
-                error_message = 'The AI service is temporarily unavailable, so a starter interview practice set is shown below.'
-        except Exception:
-            logger.exception('Interview prep generation failed for role=%s', role)
+                if generated.get('provider_error') == 'truncated_response':
+                    error_message = (
+                        'Groq reached the completion-token limit before producing '
+                        'a valid complete set. Starter questions are shown; they '
+                        'are not AI-generated, and no extra generation request '
+                        'was made.'
+                    )
+                else:
+                    error_message = _ai_fallback_notice(generated)
+        except Exception as exc:
+            logger.error(
+                'Interview prep generation failed; exception_type=%s',
+                type(exc).__name__,
+            )
             error_message = 'Could not generate interview questions right now. Please try again later.'
 
     return render(request, 'interview_prep.html', {
@@ -221,8 +283,13 @@ def career_guidance(request):
             resume_guidance_skills = (skills or resume_text) if use_resume else None
             guidance = generate_career_guidance(goal=goal, resume_skills=resume_guidance_skills)
             request.session['last_career_guidance'] = guidance
-        except Exception:
-            logger.exception('Career guidance generation failed for goal=%s', goal)
+            if guidance and guidance.get('source') == 'fallback':
+                error_message = _ai_fallback_notice(guidance)
+        except Exception as exc:
+            logger.error(
+                'Career guidance generation failed; exception_type=%s',
+                type(exc).__name__,
+            )
             error_message = 'Could not generate career guidance right now. Please try again later.'
 
     return render(request, 'career_guidance.html', {

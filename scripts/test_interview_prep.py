@@ -20,12 +20,12 @@ User = get_user_model()
 result = {
     'page_load': 'FAIL',
     'submit': 'FAIL',
-    'gemini_generation': 'FAIL',
+    'groq_generation': 'FAIL',
     'result_displayed': 'FAIL',
     'retry_behavior': 'NOT TRIGGERED',
     'errors': [],
     'code_modified': 'NO',
-    'gemini_called': 'NO',
+    'groq_called': 'NO',
     'cost': '₹0'
 }
 
@@ -58,24 +58,28 @@ try:
 
     content = resp2.content.decode('utf-8', errors='ignore')
 
-    # 3. Check for indications of Gemini call or generation
+    # 3. Check for indications of Groq call or generation
     if 'Could not generate interview questions' in content or 'Could not generate' in content:
-        result['gemini_generation'] = 'FAIL'
+        result['groq_generation'] = 'FAIL'
         result['result_displayed'] = 'FAIL'
+    elif 'Starter questions · not AI-generated' in content:
+        result['groq_generation'] = 'FALLBACK'
+        result['result_displayed'] = 'PASS'
+        result['errors'].append('Groq response unavailable; labeled fallback was displayed')
     else:
         # If generated content present, template shows "Questions for"
         if 'Questions for' in content or 'Questions for' in content:
-            result['gemini_generation'] = 'PASS'
+            result['groq_generation'] = 'PASS'
             result['result_displayed'] = 'PASS'
-            result['gemini_called'] = 'YES'
+            result['groq_called'] = 'YES'
         else:
-            # Likely a configuration/runtime error due to missing Gemini
-            if 'Gemini API key is missing' in content or 'Gemini' in content:
-                result['gemini_generation'] = 'FAIL'
-                result['errors'].append('Gemini not configured')
+            # Likely a configuration/runtime error due to missing Groq
+            if 'Groq is not configured' in content or 'Groq authentication failed' in content:
+                result['groq_generation'] = 'FAIL'
+                result['errors'].append('Groq not configured or authenticated')
             else:
                 # Could be that generation returned nothing
-                result['gemini_generation'] = 'FAIL'
+                result['groq_generation'] = 'FAIL'
                 result['errors'].append('No generated content found in response')
 
     print('Interview Preparation Functional Test Results:')
