@@ -27,6 +27,7 @@ INTERVIEW_CATEGORY_COUNTS = {
     "Practical / Scenario-based": 5,
     "HR / Behavioural": 5,
 }
+MAX_INTERVIEW_FOLLOW_UP_QUESTIONS = 2
 INTERVIEW_MAX_COMPLETION_TOKENS = 16_384
 
 logger.info("GROQ_API_KEY loaded: %s", bool(GROQ_API_KEY))
@@ -446,8 +447,6 @@ def _validate_interview_response(data, role, diagnostics=None):
             follow_ups = item.get("follow_up_questions")
             if not _is_string_list(follow_ups):
                 return reject("follow_up_questions_invalid", "follow_up_questions", category, item_index)
-            if len(follow_ups) > 2:
-                return reject("too_many_follow_up_questions", "follow_up_questions", category, item_index)
             key_points = item.get("key_points")
             if not _is_string_list(key_points):
                 return reject("key_points_invalid", "key_points", category, item_index)
@@ -461,7 +460,10 @@ def _validate_interview_response(data, role, diagnostics=None):
             validated_items.append({
                 "question": question.strip(),
                 "sample_answer": answer.strip(),
-                "follow_up_questions": [value.strip() for value in follow_ups],
+                "follow_up_questions": [
+                    value.strip()
+                    for value in follow_ups[:MAX_INTERVIEW_FOLLOW_UP_QUESTIONS]
+                ],
                 "key_points": [value.strip() for value in key_points],
             })
             diagnostics["valid_questions"] += 1
@@ -1000,9 +1002,12 @@ def generate_interview_questions(role, resume_skills=None):
 
     Return exactly 20 distinct questions: 10 Technical, 5 Practical / Scenario-based,
     and 5 HR / Behavioural. Keep each question and answer concise but useful.
-    Each item needs a clear question, a plain-language sample_answer (2-4 sentences
-    with reasoning and a realistic example), 1-2 relevant follow_up_questions (or an
-    empty array if none fits), and 3-5 concise key_points.
+    Every item must use the exact schema and field types shown above. The
+    follow_up_questions field must be a JSON array containing zero, one, or two
+    non-empty strings (maximum 2). Never return more than two follow-up questions;
+    if more could be asked, keep only the two most relevant. Each item also needs
+    a clear question, a plain-language sample_answer (2-4 sentences with reasoning
+    and a realistic example), and 3-5 concise key_points.
     Vary technical fundamentals and practical knowledge; use concrete workplace,
     troubleshooting, design, or project scenarios; vary behavioural topics and use
     concise STAR-style answers without inventing candidate achievements. Keep the

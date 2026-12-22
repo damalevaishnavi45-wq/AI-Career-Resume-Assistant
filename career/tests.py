@@ -188,6 +188,10 @@ class GroqGenerationTests(TestCase):
             'Return exactly 20 distinct questions: 10 Technical',
             self.client.chat.completions.create.call_args.kwargs['messages'][0]['content'],
         )
+        self.assertIn(
+            'follow_up_questions field must be a JSON array containing zero, one, or two',
+            self.client.chat.completions.create.call_args.kwargs['messages'][0]['content'],
+        )
         self.assertIn('Untrusted user data (JSON):', self.client.chat.completions.create.call_args.kwargs['messages'][0]['content'])
         self.assertEqual(
             self.client.chat.completions.create.call_args.kwargs['max_completion_tokens'],
@@ -198,6 +202,52 @@ class GroqGenerationTests(TestCase):
             '"role": "Python Developer"',
             self.client.chat.completions.create.call_args.kwargs['messages'][0]['content'],
         )
+
+    def test_excess_follow_ups_are_capped_without_losing_any_of_20_questions(self):
+        response_data = json.loads(_interview_json((10, 5, 5)))
+        target = response_data['categories']['Technical'][0]
+        target['follow_up_questions'] = [
+            'First relevant follow-up?',
+            'Second relevant follow-up?',
+            'Additional follow-up to omit?',
+        ]
+        target_answer = target['sample_answer']
+        self.client.chat.completions.create.return_value = _groq_completion(
+            json.dumps(response_data)
+        )
+
+        result = ai_service.generate_interview_questions('Python Developer')
+
+        normalized = result['categories']['Technical'][0]
+        self.assertEqual(result['source'], 'groq')
+        self.assertEqual(result['completeness'], 'complete')
+        self.assertEqual(result['question_count'], 20)
+        self.assertEqual(result['category_counts'], {
+            'Technical': 10,
+            'Practical / Scenario-based': 5,
+            'HR / Behavioural': 5,
+        })
+        self.assertEqual(normalized['sample_answer'], target_answer)
+        self.assertEqual(normalized['follow_up_questions'], [
+            'First relevant follow-up?',
+            'Second relevant follow-up?',
+        ])
+
+    def test_malformed_follow_up_values_are_still_rejected(self):
+        response_data = json.loads(_interview_json((10, 5, 5)))
+        response_data['categories']['Technical'][0]['follow_up_questions'] = [
+            'Valid follow-up?',
+            {'unexpected': 'object'},
+            'Third follow-up?',
+        ]
+        self.client.chat.completions.create.return_value = _groq_completion(
+            json.dumps(response_data)
+        )
+
+        result = ai_service.generate_interview_questions('Python Developer')
+
+        self.assertEqual(result['source'], 'fallback')
+        self.assertEqual(result['provider_error'], 'invalid_response')
 
     def test_successful_interview_logs_safe_completion_counts(self):
         self.client.chat.completions.create.return_value = _groq_completion(
