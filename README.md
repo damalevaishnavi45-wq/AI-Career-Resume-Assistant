@@ -125,6 +125,10 @@ GROQ_MODEL=openai/gpt-oss-20b
 
 Resume uploads are limited to 5 MB, 100 PDF pages and 200,000 extracted text characters. The PDF reader also uses a bounded root-object recovery limit; extracted text is counted through pypdf's text visitor. These are practical safeguards, not a guarantee against every PDF parser CPU or memory exhaustion attack. For higher-risk deployments, PDF parsing should additionally run in a resource-limited worker/process.
 
+## Deploying on Render
+
+For a Render Web Service, set the **Build Command** to `bash build.sh` and the **Start Command** to `gunicorn backend.wsgi:application`. The build script installs `requirements.txt` and runs `python manage.py collectstatic --noinput`; `collectstatic` must complete successfully before Gunicorn starts so WhiteNoise can serve files from `STATIC_ROOT`. Keep the existing `ALLOWED_HOSTS`, `SECRET_KEY`, and other production environment variables configured in Render's environment settings; do not put their values in the repository.
+
 ## How to Run the Project
 
 1. Activate the virtual environment (see steps above).
